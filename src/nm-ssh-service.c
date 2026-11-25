@@ -134,7 +134,7 @@ typedef struct {
 
 static ValidProperty valid_properties[] = {
 	/* TRUE/FALSE will dictate whether it is an address (X.X.X.X) or not */
-	{ NM_SSH_KEY_REMOTE,               G_TYPE_STRING, 0, 0, FALSE },
+	{ NM_SSH_KEY_REMOTE,               G_TYPE_STRING, 0, 0, TRUE },
 	{ NM_SSH_KEY_LOCAL_IP,             G_TYPE_STRING, 0, 0, TRUE },
 	{ NM_SSH_KEY_REMOTE_IP,            G_TYPE_STRING, 0, 0, TRUE },
 	{ NM_SSH_KEY_NETMASK,              G_TYPE_STRING, 0, 0, TRUE },
@@ -143,16 +143,18 @@ static ValidProperty valid_properties[] = {
 	{ NM_SSH_KEY_REMOTE_DEV,           G_TYPE_INT, 0, 255, FALSE },
 	{ NM_SSH_KEY_TAP_DEV,              G_TYPE_BOOLEAN, 0, 0, FALSE },
 	{ NM_SSH_KEY_REMOTE_USERNAME,      G_TYPE_STRING, 0, 0, FALSE },
-	/* FIXME should fix host validation for IPv6 addresses */
 	{ NM_SSH_KEY_SUDO,                 G_TYPE_BOOLEAN, 0, 0, FALSE },
 	{ NM_SSH_KEY_IP_6,                 G_TYPE_BOOLEAN, 0, 0, FALSE },
-	{ NM_SSH_KEY_REMOTE_IP_6,          G_TYPE_STRING, 0, 0, FALSE },
-	{ NM_SSH_KEY_LOCAL_IP_6,           G_TYPE_STRING, 0, 0, FALSE },
-	{ NM_SSH_KEY_NETMASK_6,            G_TYPE_STRING, 0, 0, FALSE },
+	{ NM_SSH_KEY_REMOTE_IP_6,          G_TYPE_STRING, 0, 0, TRUE },
+	{ NM_SSH_KEY_LOCAL_IP_6,           G_TYPE_STRING, 0, 0, TRUE },
+	{ NM_SSH_KEY_NETMASK_6,            G_TYPE_STRING, 0, 0, TRUE },
 	{ NM_SSH_KEY_AUTH_TYPE,            G_TYPE_STRING, 0, 0, FALSE },
 	{ NM_SSH_KEY_KEY_FILE,             G_TYPE_STRING, 0, 0, FALSE },
+	{ NM_SSH_KEY_NO_REMOTE_COMMAND,    G_TYPE_STRING, 0, 0, FALSE },
 	{ NM_SSH_KEY_NO_TUNNEL_INTERFACE,  G_TYPE_STRING, 0, 0, FALSE },
 	{ NM_SSH_KEY_SOCKS_BIND_ADDRESS,   G_TYPE_STRING, 0, 0, FALSE },
+	{ NM_SSH_KEY_LOCAL_BIND_ADDRESS,   G_TYPE_STRING, 0, 0, FALSE },
+	{ NM_SSH_KEY_REMOTE_BIND_ADDRESS,  G_TYPE_STRING, 0, 0, FALSE },
 	{ NM_SSH_KEY_SSHPASS_PROMPT,       G_TYPE_STRING, 0, 0, FALSE },
 	{ NM_SSH_KEY_PASSWORD"-flags",     G_TYPE_STRING, 0, 0, FALSE },
 	{ NULL,                            G_TYPE_NONE, FALSE }
@@ -200,7 +202,7 @@ validate_one_property (const char *key, const char *value, gpointer user_data)
 		ValidProperty prop = info->table[i];
 		long int tmp;
 
-		if (!strncmp (prop.name, key, strlen(prop.name)) && strlen(prop.name) == strlen(key))
+		if (strcmp (prop.name, key))
 			continue;
 
 		switch (prop.type) {
@@ -244,6 +246,7 @@ validate_one_property (const char *key, const char *value, gpointer user_data)
 			             key, g_type_name (prop.type));
 			break;
 		}
+		return;
 	}
 
 	/* Did not find the property from valid_properties or the type did not match */
@@ -946,6 +949,39 @@ get_connection_permission_user (NMConnection *connection)
     }
 
     return NULL;
+}
+
+/* ssh runs as root, so a UNIX socket path in a forward of a user-owned
+ * connection would let that user reach root-only sockets (e.g. the system bus). */
+static gboolean
+validate_forwarding (NMConnection *connection, NMSettingVpn *s_vpn, GError **error)
+{
+	static const char *keys[] = {
+		NM_SSH_KEY_SOCKS_BIND_ADDRESS,
+		NM_SSH_KEY_LOCAL_BIND_ADDRESS,
+		NM_SSH_KEY_REMOTE_BIND_ADDRESS,
+	};
+	NMSettingConnection *s_con;
+	const char *value;
+	guint i;
+
+	s_con = nm_connection_get_setting_connection (connection);
+	if (s_con && nm_setting_connection_get_num_permissions (s_con) == 0)
+		return TRUE;
+
+	for (i = 0; i < G_N_ELEMENTS (keys); i++) {
+		value = nm_setting_vpn_get_data_item (s_vpn, keys[i]);
+		if (value && strchr (value, '/')) {
+			g_set_error (error,
+			             NM_VPN_PLUGIN_ERROR,
+			             NM_VPN_PLUGIN_ERROR_BAD_ARGUMENTS,
+			             _("property '%s' may not contain socket paths in a private connection"),
+			             keys[i]);
+			return FALSE;
+		}
+	}
+
+	return TRUE;
 }
 
 static gboolean
@@ -1679,6 +1715,9 @@ real_connect (NMVpnServicePlugin   *plugin,
 
 	/* Validate the properties */
 	if (!nm_ssh_properties_validate (s_vpn, error))
+		return FALSE;
+
+	if (!validate_forwarding (connection, s_vpn, error))
 		return FALSE;
 
 	/* A private connection runs ssh as its owner, never as root */
