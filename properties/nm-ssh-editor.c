@@ -697,7 +697,11 @@ static gboolean auth_widget_update_connection (
 	}
 	else if (!strncmp (auth_type, NM_SSH_AUTH_TYPE_SSH_AGENT, strlen(NM_SSH_AUTH_TYPE_SSH_AGENT))) {
 		/* SSH AGENT auth */
-		/* Nothing to set here, honestly!! It's here just for the sake of order */
+		/* SSH_AUTH_SOCK comes from the user's session on every connect.
+		 * Mark it not-saved: NetworkManager drops system-owned secrets
+		 * that an agent returns unless the profile already stores secrets. */
+		nm_setting_set_secret_flags (NM_SETTING (s_vpn), NM_SSH_KEY_SSH_AUTH_SOCK,
+		                             NM_SETTING_SECRET_FLAG_NOT_SAVED, NULL);
 	}
 	else {
 		success = FALSE;
