@@ -43,7 +43,13 @@
 #include <ctype.h>
 #include <errno.h>
 #include <pwd.h>
+#include <grp.h>
 #include <locale.h>
+#include <sys/ioctl.h>
+#include <net/if.h>
+#include <linux/if_tun.h>
+#include <linux/ethtool.h>
+#include <linux/sockios.h>
 
 #include <NetworkManager.h>
 
@@ -58,7 +64,6 @@
 
 static gboolean debug = FALSE;
 static GMainLoop *loop = NULL;
-static GPtrArray *tmp_file_paths;
 
 G_DEFINE_TYPE (NMSshPlugin, nm_ssh_plugin, NM_TYPE_VPN_SERVICE_PLUGIN)
 
@@ -102,8 +107,18 @@ typedef struct {
 	gchar dev_type[4];
 	gint remote_dev_number;
 	gint local_dev_number;
+	gboolean local_dev_created;
 	guint mtu;
 } NMSshPluginIOData;
+
+typedef struct {
+	gboolean drop_privileges;
+	uid_t uid;
+	gid_t gid;
+	gid_t *groups;
+	int n_groups;
+	int keep_fd;
+} SpawnCredentials;
 
 typedef struct {
 	GPid	pid;
@@ -121,7 +136,7 @@ typedef struct {
 
 static ValidProperty valid_properties[] = {
 	/* TRUE/FALSE will dictate whether it is an address (X.X.X.X) or not */
-	{ NM_SSH_KEY_REMOTE,               G_TYPE_STRING, 0, 0, FALSE },
+	{ NM_SSH_KEY_REMOTE,               G_TYPE_STRING, 0, 0, TRUE },
 	{ NM_SSH_KEY_LOCAL_IP,             G_TYPE_STRING, 0, 0, TRUE },
 	{ NM_SSH_KEY_REMOTE_IP,            G_TYPE_STRING, 0, 0, TRUE },
 	{ NM_SSH_KEY_NETMASK,              G_TYPE_STRING, 0, 0, TRUE },
@@ -130,16 +145,18 @@ static ValidProperty valid_properties[] = {
 	{ NM_SSH_KEY_REMOTE_DEV,           G_TYPE_INT, 0, 255, FALSE },
 	{ NM_SSH_KEY_TAP_DEV,              G_TYPE_BOOLEAN, 0, 0, FALSE },
 	{ NM_SSH_KEY_REMOTE_USERNAME,      G_TYPE_STRING, 0, 0, FALSE },
-	/* FIXME should fix host validation for IPv6 addresses */
 	{ NM_SSH_KEY_SUDO,                 G_TYPE_BOOLEAN, 0, 0, FALSE },
 	{ NM_SSH_KEY_IP_6,                 G_TYPE_BOOLEAN, 0, 0, FALSE },
-	{ NM_SSH_KEY_REMOTE_IP_6,          G_TYPE_STRING, 0, 0, FALSE },
-	{ NM_SSH_KEY_LOCAL_IP_6,           G_TYPE_STRING, 0, 0, FALSE },
-	{ NM_SSH_KEY_NETMASK_6,            G_TYPE_STRING, 0, 0, FALSE },
+	{ NM_SSH_KEY_REMOTE_IP_6,          G_TYPE_STRING, 0, 0, TRUE },
+	{ NM_SSH_KEY_LOCAL_IP_6,           G_TYPE_STRING, 0, 0, TRUE },
+	{ NM_SSH_KEY_NETMASK_6,            G_TYPE_STRING, 0, 0, TRUE },
 	{ NM_SSH_KEY_AUTH_TYPE,            G_TYPE_STRING, 0, 0, FALSE },
 	{ NM_SSH_KEY_KEY_FILE,             G_TYPE_STRING, 0, 0, FALSE },
+	{ NM_SSH_KEY_NO_REMOTE_COMMAND,    G_TYPE_STRING, 0, 0, FALSE },
 	{ NM_SSH_KEY_NO_TUNNEL_INTERFACE,  G_TYPE_STRING, 0, 0, FALSE },
 	{ NM_SSH_KEY_SOCKS_BIND_ADDRESS,   G_TYPE_STRING, 0, 0, FALSE },
+	{ NM_SSH_KEY_LOCAL_BIND_ADDRESS,   G_TYPE_STRING, 0, 0, FALSE },
+	{ NM_SSH_KEY_REMOTE_BIND_ADDRESS,  G_TYPE_STRING, 0, 0, FALSE },
 	{ NM_SSH_KEY_SSHPASS_PROMPT,       G_TYPE_STRING, 0, 0, FALSE },
 	{ NM_SSH_KEY_PASSWORD"-flags",     G_TYPE_STRING, 0, 0, FALSE },
 	{ NULL,                            G_TYPE_NONE, FALSE }
@@ -187,7 +204,7 @@ validate_one_property (const char *key, const char *value, gpointer user_data)
 		ValidProperty prop = info->table[i];
 		long int tmp;
 
-		if (!strncmp (prop.name, key, strlen(prop.name)) && strlen(prop.name) == strlen(key))
+		if (strcmp (prop.name, key))
 			continue;
 
 		switch (prop.type) {
@@ -231,6 +248,7 @@ validate_one_property (const char *key, const char *value, gpointer user_data)
 			             key, g_type_name (prop.type));
 			break;
 		}
+		return;
 	}
 
 	/* Did not find the property from valid_properties or the type did not match */
@@ -680,23 +698,53 @@ nm_ssh_stderr_cb (GIOChannel *source, GIOCondition condition, gpointer user_data
 	return TRUE;
 }
 
+/* Create a persistent tun/tap device owned by @owner, so ssh can attach to it
+ * without CAP_NET_ADMIN. Returns the device number, or -1 on failure. */
 static gint
-nm_ssh_get_free_device (const char *device_type)
+nm_ssh_create_device (const char *device_type, uid_t owner)
 {
-	gint device;
-	char *system_cmd;
+	struct ifreq ifr;
+	gint device = -1;
+	int fd;
 
-	for (device = 0; device <= 255; device++)
-	{
-		system_cmd = (gpointer) g_strdup_printf ("%s link show %s%d > /dev/null 2>&1", IPROUTE2, device_type, device);
-		if (system(system_cmd) != 0)
-		{
-			g_free(system_cmd);
-			return device;
-		}
-		g_free(system_cmd);
+	fd = open ("/dev/net/tun", O_RDWR | O_CLOEXEC);
+	if (fd < 0) {
+		g_warning ("Could not open /dev/net/tun: %s", g_strerror (errno));
+		return -1;
 	}
-	return -1;
+
+	memset (&ifr, 0, sizeof (ifr));
+	ifr.ifr_flags = (strcmp (device_type, "tap") ? IFF_TUN : IFF_TAP) | IFF_NO_PI;
+	g_snprintf (ifr.ifr_name, sizeof (ifr.ifr_name), "%s%%d", device_type);
+
+	if (ioctl (fd, TUNSETIFF, &ifr) < 0
+	    || ioctl (fd, TUNSETOWNER, (unsigned long) owner) < 0
+	    || ioctl (fd, TUNSETPERSIST, 1) < 0)
+		g_warning ("Could not create %s device: %s", device_type, g_strerror (errno));
+	else
+		device = atoi (ifr.ifr_name + strlen (device_type));
+
+	close (fd);
+	return device;
+}
+
+static void
+nm_ssh_delete_device (NMSshPluginIOData *io_data)
+{
+	char *name;
+	const char *argv[] = { IPROUTE2, "link", "delete", NULL, NULL };
+
+	if (!io_data || !io_data->local_dev_created)
+		return;
+
+	name = g_strdup_printf ("%s%d", io_data->dev_type, io_data->local_dev_number);
+	argv[3] = name;
+	if (!g_spawn_sync (NULL, (char **) argv, NULL,
+	                   G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL,
+	                   NULL, NULL, NULL, NULL, NULL, NULL))
+		g_warning ("Could not delete device %s", name);
+	g_free (name);
+	io_data->local_dev_created = FALSE;
 }
 
 static void
@@ -748,6 +796,7 @@ ssh_watch_cb (GPid pid, gint status, gpointer user_data)
 	}
 	g_source_remove(priv->io_data->socket_channel_stderr_eventid);
 	close (g_io_channel_unix_get_fd(priv->io_data->ssh_stderr_channel));
+	nm_ssh_delete_device (priv->io_data);
 
 	if (good_exit)
 		nm_vpn_service_plugin_disconnect (plugin, NULL);
@@ -829,64 +878,33 @@ get_ssh_arg_int (const char *arg, long int *retval)
 	return TRUE;
 }
 
-/*
-+ * Given a file name and an (optional) user name owning the
-+ * connection, returns the file name to be used in the configuration.
-+ *
-+ * If the user is set, the file is accessed on behalf of the user,
-+ * and copied to a temporary file readable only by root. If
-+ * requested, the file name is unescaped.
-+ *
-+ * The returned file name must be freed by the caller.
-+ */
-static char *
-access_file (const char *filename,
-             const char *user,
-             gboolean do_unescape,
-             GError **error)
- {
-	char *tmp = NULL;
-	char *to_free = NULL;
+/* Runs in the forked child before exec: only async-signal-safe calls. */
+static void
+ssh_child_setup (gpointer user_data)
+{
+	SpawnCredentials *cred = user_data;
 
-	g_return_val_if_fail (filename, NULL);
-	g_return_val_if_fail (!error || !*error, NULL);
+	if (cred->keep_fd >= 0 && fcntl (cred->keep_fd, F_SETFD, 0) < 0)
+		_exit (127);
 
-	if (!user) {
-		if (do_unescape) {
-			return nm_utils_str_utf8safe_unescape_cp (filename);
-		} else
-			return g_strdup (filename);
-	}
+	if (!cred->drop_privileges)
+		return;
 
-	/* Private connection */
-
-	if (do_unescape) {
-		filename = nm_utils_str_utf8safe_unescape (filename, &to_free);
-	}
-
-	tmp = nm_utils_copy_cert_as_user (filename, user, error);
-	g_free (to_free);
-	if (!tmp)
-		return NULL;
-
-	g_ptr_array_add (tmp_file_paths, g_strdup (tmp));
-
-	return tmp;
+	if (setgroups (cred->n_groups, cred->groups) < 0
+	    || setgid (cred->gid) < 0
+	    || setuid (cred->uid) < 0)
+		_exit (127);
 }
 
 static char*
-get_known_hosts_file(const char *username,
-	const char* ssh_agent_socket)
+get_known_hosts_file(const char* ssh_agent_socket)
 {
 	struct stat info;
 	struct passwd *pw = NULL;
 	char *ssh_known_hosts = NULL;
-	
-	/* Probe by passed username */
-	if (username) {
-		pw = getpwnam(username);
+
 	/* Probe by passed ssh-agent socket ownership */
-	} else if (ssh_agent_socket) {
+	if (ssh_agent_socket) {
 		if (0 == stat(ssh_agent_socket, &info)) {
 			pw = getpwuid(info.st_uid);
 		} else {
@@ -935,10 +953,106 @@ get_connection_permission_user (NMConnection *connection)
     return NULL;
 }
 
+/* ssh runs as root, so a UNIX socket path in a forward of a user-owned
+ * connection would let that user reach root-only sockets (e.g. the system bus). */
+static gboolean
+validate_forwarding (NMConnection *connection, NMSettingVpn *s_vpn, GError **error)
+{
+	static const char *keys[] = {
+		NM_SSH_KEY_SOCKS_BIND_ADDRESS,
+		NM_SSH_KEY_LOCAL_BIND_ADDRESS,
+		NM_SSH_KEY_REMOTE_BIND_ADDRESS,
+	};
+	NMSettingConnection *s_con;
+	const char *value;
+	guint i;
+
+	s_con = nm_connection_get_setting_connection (connection);
+	if (s_con && nm_setting_connection_get_num_permissions (s_con) == 0)
+		return TRUE;
+
+	for (i = 0; i < G_N_ELEMENTS (keys); i++) {
+		value = nm_setting_vpn_get_data_item (s_vpn, keys[i]);
+		if (value && strchr (value, '/')) {
+			g_set_error (error,
+			             NM_VPN_PLUGIN_ERROR,
+			             NM_VPN_PLUGIN_ERROR_BAD_ARGUMENTS,
+			             _("property '%s' may not contain socket paths in a private connection"),
+			             keys[i]);
+			return FALSE;
+		}
+	}
+
+	return TRUE;
+}
+
+/* Returns TRUE if 'ifname' exists and is driven by the dummy driver */
+static gboolean
+interface_is_dummy (const char *ifname)
+{
+	struct ifreq ifr;
+	struct ethtool_drvinfo drvinfo;
+	int fd;
+	gboolean is_dummy = FALSE;
+
+	fd = socket (AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+	if (fd < 0)
+		return FALSE;
+
+	memset (&ifr, 0, sizeof (ifr));
+	memset (&drvinfo, 0, sizeof (drvinfo));
+	g_strlcpy (ifr.ifr_name, ifname, IFNAMSIZ);
+	drvinfo.cmd = ETHTOOL_GDRVINFO;
+	ifr.ifr_data = (void *) &drvinfo;
+
+	if (ioctl (fd, SIOCETHTOOL, &ifr) == 0)
+		is_dummy = !strcmp (drvinfo.driver, "dummy");
+
+	close (fd);
+	return is_dummy;
+}
+
+/* NetworkManager applies the VPN's IP configuration and routes to the
+ * no-tunnel interface, so a private connection may only name a dummy
+ * interface, never a real one such as eth0. */
+static gboolean
+validate_no_tunnel_interface (NMConnection *connection, NMSettingVpn *s_vpn, GError **error)
+{
+	NMSettingConnection *s_con;
+	const char *ifname;
+
+	ifname = nm_setting_vpn_get_data_item (s_vpn, NM_SSH_KEY_NO_TUNNEL_INTERFACE);
+	if (!ifname)
+		return TRUE;
+
+	if (!nm_utils_iface_valid_name (ifname)) {
+		g_set_error (error,
+		             NM_VPN_PLUGIN_ERROR,
+		             NM_VPN_PLUGIN_ERROR_BAD_ARGUMENTS,
+		             _("invalid interface name '%s'"), ifname);
+		return FALSE;
+	}
+
+	s_con = nm_connection_get_setting_connection (connection);
+	if (s_con && nm_setting_connection_get_num_permissions (s_con) == 0)
+		return TRUE;
+
+	if (!interface_is_dummy (ifname)) {
+		g_set_error (error,
+		             NM_VPN_PLUGIN_ERROR,
+		             NM_VPN_PLUGIN_ERROR_BAD_ARGUMENTS,
+		             _("'%s' must be an existing dummy interface in a private connection"),
+		             ifname);
+		return FALSE;
+	}
+
+	return TRUE;
+}
+
 static gboolean
 nm_ssh_start_ssh_binary (NMSshPlugin *plugin,
 	NMSettingVpn *s_vpn,
-	const char *default_username,
+	SpawnCredentials *cred,
 	GError **error)
 {
 	/* This giant function is basically taking care of passing all the
@@ -948,7 +1062,6 @@ nm_ssh_start_ssh_binary (NMSshPlugin *plugin,
 	const char *ssh_binary = NULL, *sshpass_binary = NULL, *tmp = NULL;
 	const char *remote = NULL, *port = NULL, *mtu = NULL, *ssh_agent_socket = NULL, *auth_type = NULL;
 	char *known_hosts_file = NULL;
-	char *known_hosts_file_tmp = NULL;
 	const char *ssh_private_key = NULL;
 	char *ssh_private_key_tmp = NULL;
 	char *tmp_arg = NULL;
@@ -1045,6 +1158,7 @@ nm_ssh_start_ssh_binary (NMSshPlugin *plugin,
 			tmp = (gpointer) g_strdup_printf ("-d%d", sshpass_pipe[0]);
 			add_ssh_arg (args, tmp);
 			g_free((gpointer) tmp);
+			cred->keep_fd = sshpass_pipe[0];
 		} else {
 			/* No password specified? Exit! */
 			g_set_error (
@@ -1077,8 +1191,8 @@ nm_ssh_start_ssh_binary (NMSshPlugin *plugin,
 		if (!strncmp (auth_type, NM_SSH_AUTH_TYPE_KEY, strlen(NM_SSH_AUTH_TYPE_KEY))) {
 			ssh_private_key = nm_setting_vpn_get_data_item (s_vpn, NM_SSH_KEY_KEY_FILE);
 
-			// Add private key in a safe manner
-			ssh_private_key_tmp = access_file (ssh_private_key, default_username, TRUE, error);
+			if (ssh_private_key)
+				ssh_private_key_tmp = nm_utils_str_utf8safe_unescape_cp (ssh_private_key);
 
 			if (ssh_private_key_tmp && strlen (ssh_private_key_tmp)) {
 				/* Specify key file */
@@ -1140,23 +1254,19 @@ nm_ssh_start_ssh_binary (NMSshPlugin *plugin,
 	 * that we should use its .ssh/known_hosts file
 	 * So we'll probe the user owning SSH_AUTH_SOCK and then use
 	 * -o UserKnownHostsFile=$HOME/.ssh/known_hosts */
-	known_hosts_file = get_known_hosts_file(default_username, ssh_agent_socket);
+	/* When running as the connection owner, ssh uses their own known_hosts */
+	if (!cred->drop_privileges) {
+		known_hosts_file = get_known_hosts_file(ssh_agent_socket);
+		if (!(known_hosts_file && strlen (known_hosts_file))) {
+			g_warning("Using root's .ssh/known_hosts");
+		} else {
+			if (debug)
+				g_message("Using known_hosts at: '%s'", known_hosts_file);
 
-	if (!(known_hosts_file && strlen (known_hosts_file))) {
-		g_warning("Using root's .ssh/known_hosts");
-	} else {
-		// Verify access to known_hosts_file and add safely
-		known_hosts_file_tmp = access_file (known_hosts_file, default_username, TRUE, error);
-		if (!(known_hosts_file_tmp && strlen (known_hosts_file_tmp)))
-			return FALSE;
-
-		if (debug)
-			g_message("Using known_hosts at: '%s' (%s)", known_hosts_file_tmp, known_hosts_file);
-
-		add_ssh_arg (args, "-o");
-		add_ssh_arg (args, g_strdup_printf("UserKnownHostsFile=%s", known_hosts_file_tmp) );
-		g_free(known_hosts_file);
-		g_free(known_hosts_file_tmp);
+			add_ssh_arg (args, "-o");
+			add_ssh_arg (args, g_strdup_printf("UserKnownHostsFile=%s", known_hosts_file) );
+			g_free(known_hosts_file);
+		}
 	}
 
 	add_ssh_arg (args, "-o");
@@ -1179,13 +1289,16 @@ nm_ssh_start_ssh_binary (NMSshPlugin *plugin,
 		}
 
 		/* Get a local tun/tap */
-		priv->io_data->local_dev_number = nm_ssh_get_free_device(priv->io_data->dev_type);
+		priv->io_data->local_dev_number = nm_ssh_create_device (
+			priv->io_data->dev_type,
+			cred->drop_privileges ? cred->uid : 0);
 		if (priv->io_data->local_dev_number == -1)
 		{
 			g_warning("Could not assign a free tun/tap device.");
 			nm_vpn_service_plugin_failure (NM_VPN_SERVICE_PLUGIN (plugin), NM_VPN_PLUGIN_FAILURE_CONNECT_FAILED);
 			return FALSE;
 		}
+		priv->io_data->local_dev_created = TRUE;
 	}
 
 	/* Device, either tun or tap */
@@ -1526,7 +1639,7 @@ nm_ssh_start_ssh_binary (NMSshPlugin *plugin,
 
 	/* Spawn with pipes */
 	if (!g_spawn_async_with_pipes (NULL, (char **) args->pdata, envp,
-						G_SPAWN_DO_NOT_REAP_CHILD | G_SPAWN_LEAVE_DESCRIPTORS_OPEN, NULL, NULL, &pid,
+						G_SPAWN_DO_NOT_REAP_CHILD, ssh_child_setup, cred, &pid,
 						&ssh_stdin_fd, NULL, &ssh_stderr_fd,
 						error)) {
 		free_ssh_args (args);
@@ -1583,6 +1696,42 @@ nm_ssh_start_ssh_binary (NMSshPlugin *plugin,
 }
 
 static gboolean
+get_spawn_credentials (const char *user_name, SpawnCredentials *cred, GError **error)
+{
+	struct passwd *pw;
+	int n_groups = 0;
+
+	pw = getpwnam (user_name);
+	if (!pw) {
+		g_set_error (error,
+		             NM_VPN_PLUGIN_ERROR,
+		             NM_VPN_PLUGIN_ERROR_BAD_ARGUMENTS,
+		             _("Unknown connection owner '%s'."),
+		             user_name);
+		return FALSE;
+	}
+
+	getgrouplist (pw->pw_name, pw->pw_gid, NULL, &n_groups);
+	cred->groups = g_new (gid_t, MAX (n_groups, 1));
+	if (getgrouplist (pw->pw_name, pw->pw_gid, cred->groups, &n_groups) < 0) {
+		g_free (cred->groups);
+		cred->groups = NULL;
+		g_set_error (error,
+		             NM_VPN_PLUGIN_ERROR,
+		             NM_VPN_PLUGIN_ERROR_BAD_ARGUMENTS,
+		             _("Could not get groups of connection owner '%s'."),
+		             user_name);
+		return FALSE;
+	}
+
+	cred->drop_privileges = TRUE;
+	cred->uid = pw->pw_uid;
+	cred->gid = pw->pw_gid;
+	cred->n_groups = n_groups;
+	return TRUE;
+}
+
+static gboolean
 validate_ssh_agent_socket(const char* ssh_agent_socket, GError **error)
 {
 	GFile           *gfile = NULL;
@@ -1611,8 +1760,11 @@ real_connect (NMVpnServicePlugin   *plugin,
 	NMConnection  *connection,
 	GError       **error)
 {
+	NMSshPluginPrivate *priv = NM_SSH_PLUGIN_GET_PRIVATE (plugin);
 	NMSettingVpn *s_vpn;
 	const char *user_name;
+	SpawnCredentials cred = { .drop_privileges = FALSE, .keep_fd = -1 };
+	gboolean success;
 
 	s_vpn = NM_SETTING_VPN (nm_connection_get_setting (connection, NM_TYPE_SETTING_VPN));
 	if (!s_vpn) {
@@ -1630,11 +1782,23 @@ real_connect (NMVpnServicePlugin   *plugin,
 	if (!nm_ssh_properties_validate (s_vpn, error))
 		return FALSE;
 
-	/* Finally, try to start SSH */
-	if (!nm_ssh_start_ssh_binary (NM_SSH_PLUGIN (plugin), s_vpn, user_name, error))
+	if (!validate_forwarding (connection, s_vpn, error))
 		return FALSE;
 
-	return TRUE;
+	if (!validate_no_tunnel_interface (connection, s_vpn, error))
+		return FALSE;
+
+	/* A private connection runs ssh as its owner, never as root */
+	if (user_name && !get_spawn_credentials (user_name, &cred, error))
+		return FALSE;
+
+	/* Finally, try to start SSH */
+	success = nm_ssh_start_ssh_binary (NM_SSH_PLUGIN (plugin), s_vpn, &cred, error);
+	if (!success)
+		nm_ssh_delete_device (priv->io_data);
+
+	g_free (cred.groups);
+	return success;
 }
 
 static gboolean
@@ -1828,7 +1992,6 @@ main (int argc, char *argv[])
 	gboolean persist = FALSE;
 	GOptionContext *opt_ctx = NULL;
 	gchar *bus_name = NM_DBUS_SERVICE_SSH;
-	guint i;
 
 	GOptionEntry options[] = {
 		{ "persist", 0, 0, G_OPTION_ARG_NONE, &persist, N_("Don't quit when VPN connection terminates"), NULL },
@@ -1877,8 +2040,6 @@ main (int argc, char *argv[])
 	if (!plugin)
 		exit (EXIT_FAILURE);
 
-	tmp_file_paths = g_ptr_array_new_with_free_func(g_free);
-
 	loop = g_main_loop_new (NULL, FALSE);
 
 	if (!persist)
@@ -1887,10 +2048,7 @@ main (int argc, char *argv[])
 	setup_signals ();
 	g_main_loop_run (loop);
 
-	for (i = 0; i < tmp_file_paths->len; i++) {
-		unlink ((const char *) tmp_file_paths->pdata[i]);
-	}
-	g_ptr_array_unref (tmp_file_paths);
+	nm_ssh_delete_device (NM_SSH_PLUGIN_GET_PRIVATE (plugin)->io_data);
 
 	g_main_loop_unref (loop);
 	g_object_unref (plugin);
