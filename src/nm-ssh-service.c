@@ -48,6 +48,8 @@
 #include <sys/ioctl.h>
 #include <net/if.h>
 #include <linux/if_tun.h>
+#include <linux/ethtool.h>
+#include <linux/sockios.h>
 
 #include <NetworkManager.h>
 
@@ -984,6 +986,69 @@ validate_forwarding (NMConnection *connection, NMSettingVpn *s_vpn, GError **err
 	return TRUE;
 }
 
+/* Returns TRUE if 'ifname' exists and is driven by the dummy driver */
+static gboolean
+interface_is_dummy (const char *ifname)
+{
+	struct ifreq ifr;
+	struct ethtool_drvinfo drvinfo;
+	int fd;
+	gboolean is_dummy = FALSE;
+
+	fd = socket (AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+	if (fd < 0)
+		return FALSE;
+
+	memset (&ifr, 0, sizeof (ifr));
+	memset (&drvinfo, 0, sizeof (drvinfo));
+	g_strlcpy (ifr.ifr_name, ifname, IFNAMSIZ);
+	drvinfo.cmd = ETHTOOL_GDRVINFO;
+	ifr.ifr_data = (void *) &drvinfo;
+
+	if (ioctl (fd, SIOCETHTOOL, &ifr) == 0)
+		is_dummy = !strcmp (drvinfo.driver, "dummy");
+
+	close (fd);
+	return is_dummy;
+}
+
+/* NetworkManager applies the VPN's IP configuration and routes to the
+ * no-tunnel interface, so a private connection may only name a dummy
+ * interface, never a real one such as eth0. */
+static gboolean
+validate_no_tunnel_interface (NMConnection *connection, NMSettingVpn *s_vpn, GError **error)
+{
+	NMSettingConnection *s_con;
+	const char *ifname;
+
+	ifname = nm_setting_vpn_get_data_item (s_vpn, NM_SSH_KEY_NO_TUNNEL_INTERFACE);
+	if (!ifname)
+		return TRUE;
+
+	if (!nm_utils_iface_valid_name (ifname)) {
+		g_set_error (error,
+		             NM_VPN_PLUGIN_ERROR,
+		             NM_VPN_PLUGIN_ERROR_BAD_ARGUMENTS,
+		             _("invalid interface name '%s'"), ifname);
+		return FALSE;
+	}
+
+	s_con = nm_connection_get_setting_connection (connection);
+	if (s_con && nm_setting_connection_get_num_permissions (s_con) == 0)
+		return TRUE;
+
+	if (!interface_is_dummy (ifname)) {
+		g_set_error (error,
+		             NM_VPN_PLUGIN_ERROR,
+		             NM_VPN_PLUGIN_ERROR_BAD_ARGUMENTS,
+		             _("'%s' must be an existing dummy interface in a private connection"),
+		             ifname);
+		return FALSE;
+	}
+
+	return TRUE;
+}
+
 static gboolean
 nm_ssh_start_ssh_binary (NMSshPlugin *plugin,
 	NMSettingVpn *s_vpn,
@@ -1718,6 +1783,9 @@ real_connect (NMVpnServicePlugin   *plugin,
 		return FALSE;
 
 	if (!validate_forwarding (connection, s_vpn, error))
+		return FALSE;
+
+	if (!validate_no_tunnel_interface (connection, s_vpn, error))
 		return FALSE;
 
 	/* A private connection runs ssh as its owner, never as root */
