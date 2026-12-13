@@ -925,8 +925,13 @@ get_known_hosts_file(const char* ssh_agent_socket)
 	return ssh_known_hosts;
 }
 
-static const char *
-get_connection_permission_user (NMConnection *connection)
+/* Find the single user owning a private connection. ssh runs as that user,
+ * so a connection listing several users is refused: the plugin cannot tell
+ * which of them activated it. *user_name is NULL for system connections. */
+static gboolean
+get_connection_permission_user (NMConnection *connection,
+                                const char **user_name,
+                                GError **error)
 {
     NMSettingConnection *s_con;
     const char *ptype;
@@ -935,23 +940,46 @@ get_connection_permission_user (NMConnection *connection)
     guint num_perms;
     guint i;
 
+    *user_name = NULL;
+
     s_con = nm_connection_get_setting_connection (connection);
     if (!s_con)
-        return NULL;
+        return TRUE;
 
     num_perms = nm_setting_connection_get_num_permissions (s_con);
     if (num_perms == 0)
-        return NULL;
+        return TRUE;
 
     for (i = 0; i < num_perms; i++) {
         if (!nm_setting_connection_get_permission (s_con, i, &ptype, &pitem, &pdetail))
             continue;
 
-        if (nm_streq0 (ptype, "user"))
-            return pitem;
+        if (!nm_streq0 (ptype, "user"))
+            continue;
+
+        if (*user_name) {
+            *user_name = NULL;
+            g_set_error (error,
+                         NM_VPN_PLUGIN_ERROR,
+                         NM_VPN_PLUGIN_ERROR_BAD_ARGUMENTS,
+                         "%s",
+                         _("A private connection may list only one user. Use a system connection to share it."));
+            return FALSE;
+        }
+        *user_name = pitem;
     }
 
-    return NULL;
+    /* Restricted, but to nobody we can run as: never fall back to root */
+    if (!*user_name) {
+        g_set_error (error,
+                     NM_VPN_PLUGIN_ERROR,
+                     NM_VPN_PLUGIN_ERROR_BAD_ARGUMENTS,
+                     "%s",
+                     _("Could not determine the user owning this private connection."));
+        return FALSE;
+    }
+
+    return TRUE;
 }
 
 /* ssh runs as root, so a UNIX socket path in a forward of a user-owned
@@ -1777,7 +1805,8 @@ real_connect (NMVpnServicePlugin   *plugin,
 		return FALSE;
 	}
 
-	user_name = get_connection_permission_user (connection);
+	if (!get_connection_permission_user (connection, &user_name, error))
+		return FALSE;
 
 	/* Validate the properties */
 	if (!nm_ssh_properties_validate (s_vpn, error))
